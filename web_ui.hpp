@@ -23,11 +23,7 @@ static const char kDashboardHtml[] = R"HTML(<!DOCTYPE html>
   .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; margin-bottom:12px; }
   .card h2 { font-size:15px; color:#79c0ff; margin-bottom:10px; border-bottom:1px solid var(--border); padding-bottom:6px; }
   .cam-wrap { position:relative; width:100%; background:#000; border-radius:8px; overflow:hidden; aspect-ratio:4/3; }
-  .cam-wrap canvas { width:100%; height:100%; object-fit:contain; display:block; }
-  .live-pill { font-size:12px; font-weight:700; padding:2px 8px; border-radius:12px; background:#21262d; color:var(--muted); white-space:nowrap; }
-  .live-pill.live { background:#12381d; color:#3fb950; border:1px solid #238636; }
-  .live-pill.warn { background:#3b2c0a; color:#e3b341; border:1px solid #9e6a03; }
-  .live-pill.paused { background:#21262d; color:#8b949e; border:1px solid #30363d; }
+  .cam-wrap img { width:100%; height:100%; object-fit:contain; display:block; }
   .shortcuts { display:grid; grid-template-columns:repeat(5, 1fr); gap:8px; margin-bottom:10px; }
   button { cursor:pointer; border:1px solid var(--border); background:#21262d; color:var(--text);
            padding:10px 8px; border-radius:8px; font-size:13px; font-weight:600; transition:.15s; }
@@ -69,12 +65,9 @@ static const char kDashboardHtml[] = R"HTML(<!DOCTYPE html>
 <div class="grid">
   <div>
     <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--border);padding-bottom:6px;margin-bottom:10px;gap:8px;">
-        <h2 style="margin:0;border:0;padding:0;">📷 項目五：即時視覺保全（YOLO-Pose + 動態 + 特定識別色）</h2>
-        <span id="liveBadge" class="live-pill warn">● 同步中...</span>
-      </div>
+      <h2>📷 項目五：即時視覺保全（YOLO-Pose + 動態 + 特定識別色）</h2>
       <div class="cam-wrap">
-        <canvas id="camCanvas" width="480" height="360"></canvas>
+        <img id="camImg" src="/stream" alt="Live Camera Stream">
       </div>
       <div class="row" style="justify-content:space-between; margin-top:8px; font-size:13px;">
         <span>識別證顏色：
@@ -245,10 +238,6 @@ static const char kDashboardHtml[] = R"HTML(<!DOCTYPE html>
           '</b> | 識別色: <b style="color:' + (s.badge_ok ? '#3fb950' : '#f85149') + '">' +
           (s.badge_ok ? '合法通過' : '未偵測') + '</b> | ' + inferMs + ' ms';
 
-        if (typeof s.stream_fps === 'number' && s.stream_fps > 0) {
-          targetFps = s.stream_fps;
-        }
-
         var banner = document.getElementById('authBanner');
         if (s.last_unlock_msg && banner) {
           banner.innerHTML = '🔔 <b>最近解鎖狀態：</b>' + s.last_unlock_msg +
@@ -276,125 +265,15 @@ static const char kDashboardHtml[] = R"HTML(<!DOCTYPE html>
     else if (e.key === '5' || e.key === 'r' || e.key === 'R') setMode('RESET');
   });
 
-  var canvas = document.getElementById('camCanvas');
-  var ctx = canvas ? canvas.getContext('2d') : null;
-  var liveBadge = document.getElementById('liveBadge');
-  var targetFps = 5;
-  var frameSeq = 0;
-  var activeLoader = null;
-  var nextTimer = null;
-  var watchdogTimer = null;
-  var stopped = false;
-  var emaFps = 0;
-  var lastDrawMs = 0;
-
-  function setLiveBadge(cls, text) {
-    if (!liveBadge) return;
-    liveBadge.className = 'live-pill ' + cls;
-    liveBadge.textContent = text;
-  }
-
-  function cancelPendingFrame() {
-    if (nextTimer) {
-      clearTimeout(nextTimer);
-      nextTimer = null;
-    }
-    if (watchdogTimer) {
-      clearTimeout(watchdogTimer);
-      watchdogTimer = null;
-    }
-    if (activeLoader) {
-      activeLoader.onload = null;
-      activeLoader.onerror = null;
-      activeLoader.src = '';
-      activeLoader = null;
-    }
-  }
-
-  function scheduleNextFrame(delayMs) {
-    if (stopped || document.hidden) return;
-    if (nextTimer) clearTimeout(nextTimer);
-    nextTimer = setTimeout(pullLatestFrame, delayMs);
-  }
-
-  function pullLatestFrame() {
-    if (stopped || !ctx || document.hidden) return;
-    cancelPendingFrame();
-
-    var loader = new Image();
-    activeLoader = loader;
-    var reqStart = Date.now();
-    var handled = false;
-
-    function onFail() {
-      if (handled || stopped) return;
-      handled = true;
-      cancelPendingFrame();
-      setLiveBadge('warn', '⏳ 重新同步中...');
-      scheduleNextFrame(300);
-    }
-
-    watchdogTimer = setTimeout(onFail, 2500);
-
-    loader.onload = function() {
-      if (handled || stopped) return;
-      handled = true;
-      if (watchdogTimer) {
-        clearTimeout(watchdogTimer);
-        watchdogTimer = null;
-      }
-      activeLoader = null;
-
-      if (loader.naturalWidth > 0 && loader.naturalHeight > 0) {
-        if (canvas.width !== loader.naturalWidth || canvas.height !== loader.naturalHeight) {
-          canvas.width = loader.naturalWidth;
-          canvas.height = loader.naturalHeight;
-        }
-        ctx.drawImage(loader, 0, 0);
-      }
-
-      var now = Date.now();
-      if (lastDrawMs > 0) {
-        var dt = now - lastDrawMs;
-        if (dt > 0) {
-          var instFps = 1000 / dt;
-          emaFps = (emaFps > 0) ? (emaFps * 0.7 + instFps * 0.3) : instFps;
-        }
-      }
-      lastDrawMs = now;
-      setLiveBadge('live', '● LIVE ' + (emaFps > 0 ? emaFps.toFixed(1) : targetFps.toFixed(0)) + ' FPS');
-
-      var elapsed = now - reqStart;
-      var period = Math.round(1000 / Math.max(1, targetFps));
-      var delay = Math.max(20, period - elapsed);
-      scheduleNextFrame(delay);
-    };
-
-    loader.onerror = onFail;
-    loader.src = '/frame.jpg?t=' + (++frameSeq) + '_' + reqStart;
-  }
-
-  document.addEventListener('visibilitychange', function() {
-    if (document.hidden) {
-      cancelPendingFrame();
-      setLiveBadge('paused', '⏸ 背景暫停');
-    } else if (!stopped) {
-      lastDrawMs = 0;
-      setLiveBadge('warn', '● 同步中...');
-      pullLatestFrame();
-    }
-  });
-
   window.addEventListener('beforeunload', function() {
-    stopped = true;
-    cancelPendingFrame();
+    var img = document.getElementById('camImg');
+    if (img) img.src = '';
   });
 
   setInterval(pollStatus, 800);
   setInterval(fetchLogs, 2500);
   pollStatus();
   fetchLogs();
-  pullLatestFrame();
 })();
 </script>
 </body>

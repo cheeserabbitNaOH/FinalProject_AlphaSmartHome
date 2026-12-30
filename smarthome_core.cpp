@@ -63,8 +63,8 @@ static bool g_trt_loaded = false;
 static YoloPoseTRT g_detector;
 
 /* 效能與頻寬節流參數（可透過環境變數覆蓋） */
-static int g_ai_max_fps = 6;
-static int g_stream_max_fps = 5;
+static int g_ai_max_fps = 10;
+static int g_stream_max_fps = 10;
 static int g_jpeg_quality = 55;
 static int g_stream_width = 480;
 static std::atomic<int> g_stream_clients(0);
@@ -77,25 +77,10 @@ static pthread_mutex_t g_frame_mtx = PTHREAD_MUTEX_INITIALIZER;
 static cv::Mat g_raw_frame;
 static uint64_t g_raw_seq = 0;
 
-/* MJPEG / 即時單幀輸出緩衝保護 */
+/* MJPEG 輸出緩衝保護 */
 static pthread_mutex_t g_jpeg_mtx = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<uchar> g_jpeg_buf;
 static uint64_t g_jpeg_seq = 0;
-static int64_t g_jpeg_ts_ms = 0;
-static std::atomic<int64_t> g_last_frame_req_ms(0);
-static const int64_t kFrameViewerTimeoutMs = 4000;
-
-static int64_t now_steady_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
-static bool has_active_viewer() {
-    if (g_stream_clients.load() > 0) return true;
-    int64_t last_ms = g_last_frame_req_ms.load();
-    return (last_ms > 0) && ((now_steady_ms() - last_ms) <= kFrameViewerTimeoutMs);
-}
 
 /* 智慧宅系統共享狀態保護 */
 struct SmartHomeState {
@@ -536,8 +521,8 @@ static void *ai_vision_thread_fn(void *) {
         g_state.infer_ms = infer_ms;
         pthread_mutex_unlock(&g_state_mtx);
 
-        /* 僅在有瀏覽器觀看 /stream 或近期拉取 /frame.jpg 時才繪製 HUD 並壓縮 JPEG，大幅節省 TX2 CPU 與發熱 */
-        if (has_active_viewer()) {
+        /* 僅在有瀏覽器觀看 /stream 時才繪製 HUD 並壓縮 JPEG，大幅節省 TX2 CPU 與發熱 */
+        if (g_stream_clients.load() > 0) {
             int out_w = std::min(g_stream_width, frame.cols);
             int out_h = (out_w == frame.cols)
                             ? frame.rows
@@ -581,11 +566,9 @@ static void *ai_vision_thread_fn(void *) {
 
             std::vector<uchar> encoded;
             if (cv::imencode(".jpg", disp, encoded, jpg_params)) {
-                int64_t ts_ms = now_steady_ms();
                 pthread_mutex_lock(&g_jpeg_mtx);
                 g_jpeg_buf = std::move(encoded);
                 g_jpeg_seq++;
-                g_jpeg_ts_ms = ts_ms;
                 pthread_mutex_unlock(&g_jpeg_mtx);
             }
         }
@@ -773,24 +756,6 @@ static bool send_all(int fd, const void *data, size_t len) {
     return len == 0;
 }
 
-static void send_http_binary(int fd, const char *status, const char *ctype,
-                             const void *data, size_t len, const char *extra_headers) {
-    std::ostringstream oss;
-    oss << "HTTP/1.1 " << status << "\r\n"
-        << "Content-Type: " << ctype << "\r\n"
-        << "Content-Length: " << len << "\r\n"
-        << "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n"
-        << "Pragma: no-cache\r\n";
-    if (extra_headers && *extra_headers) {
-        oss << extra_headers;
-    }
-    oss << "Connection: close\r\n\r\n";
-    std::string hdr = oss.str();
-    if (send_all(fd, hdr.data(), hdr.size()) && len > 0) {
-        send_all(fd, data, len);
-    }
-}
-
 static void send_http_response(int fd, const char *status, const char *ctype, const std::string &body) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << "\r\n"
@@ -844,14 +809,11 @@ static void *mjpeg_client_fn(void *arg) {
     set_socket_timeouts(cfd, 3, 3);
     int nodelay = 1;
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    int sndbuf = 32768;
-    setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 
     const char *hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
-        "Cache-Control: no-store, no-cache, must-revalidate\r\n"
-        "Pragma: no-cache\r\n"
+        "Cache-Control: no-cache\r\n"
         "Connection: close\r\n\r\n";
     if (!send_all(cfd, hdr, std::strlen(hdr))) {
         close(cfd);
@@ -933,48 +895,6 @@ static void handle_http_client(int cfd) {
         return;
     }
 
-    if (path == "/frame.jpg" || path.rfind("/frame.jpg?", 0) == 0) {
-        int64_t req_ms = now_steady_ms();
-        g_last_frame_req_ms.store(req_ms);
-        int nodelay = 1;
-        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-
-        std::vector<uchar> jpg;
-        uint64_t seq = 0;
-        int64_t ts_ms = 0;
-        const int kMaxWaitIters = 30;
-        for (int i = 0; i <= kMaxWaitIters && g_running.load(); ++i) {
-            int64_t cur_ms = now_steady_ms();
-            pthread_mutex_lock(&g_jpeg_mtx);
-            bool has_buf = !g_jpeg_buf.empty();
-            bool is_fresh = has_buf && (g_jpeg_ts_ms > 0) && ((cur_ms - g_jpeg_ts_ms) <= 1500);
-            if (is_fresh || (has_buf && i == kMaxWaitIters)) {
-                jpg = g_jpeg_buf;
-                seq = g_jpeg_seq;
-                ts_ms = g_jpeg_ts_ms;
-            }
-            pthread_mutex_unlock(&g_jpeg_mtx);
-
-            if (!jpg.empty()) break;
-            if (i < kMaxWaitIters) usleep(20000);
-        }
-
-        if (jpg.empty()) {
-            send_http_response(cfd, "503 Service Unavailable", "text/plain", "Camera warming up");
-        } else {
-            int64_t age_ms = (ts_ms > 0) ? (now_steady_ms() - ts_ms) : 0;
-            if (age_ms < 0) age_ms = 0;
-            char extra[128];
-            std::snprintf(extra, sizeof(extra),
-                          "X-Frame-Seq: %llu\r\nX-Frame-Age-Ms: %lld\r\n",
-                          static_cast<unsigned long long>(seq),
-                          static_cast<long long>(age_ms));
-            send_http_binary(cfd, "200 OK", "image/jpeg", jpg.data(), jpg.size(), extra);
-        }
-        close(cfd);
-        return;
-    }
-
     if (path == "/" || path.rfind("/?", 0) == 0) {
         send_http_response(cfd, "200 OK", "text/html; charset=utf-8", kDashboardHtml);
     } else if (path == "/mobile" || path.rfind("/mobile?", 0) == 0) {
@@ -1001,7 +921,6 @@ static void handle_http_client(int cfd) {
            << "\"motion\":" << (s.motion_detected ? "true" : "false") << ","
            << "\"badge_ok\":" << (s.badge_ok ? "true" : "false") << ","
            << "\"infer_ms\":" << s.infer_ms << ","
-           << "\"stream_fps\":" << g_stream_max_fps << ","
            << "\"last_unlock_msg\":\"" << json_escape(s.last_unlock_msg) << "\""
            << "}";
         send_http_response(cfd, "200 OK", "application/json; charset=utf-8", js.str());
@@ -1101,8 +1020,8 @@ int main(int argc, char **argv) {
 
     g_dark_thresh = get_env_int("DARK_THRESH", 512);
     if (get_env_int("DARK_BELOW", 0) != 0) g_dark_below = true;
-    g_ai_max_fps = clamp_int(get_env_int("AI_MAX_FPS", 6), 1, 30);
-    g_stream_max_fps = clamp_int(get_env_int("STREAM_MAX_FPS", 5), 1, 30);
+    g_ai_max_fps = clamp_int(get_env_int("AI_MAX_FPS", 10), 1, 30);
+    g_stream_max_fps = clamp_int(get_env_int("STREAM_MAX_FPS", 10), 1, 30);
     g_jpeg_quality = clamp_int(get_env_int("JPEG_QUALITY", 55), 20, 95);
     g_stream_width = clamp_int(get_env_int("STREAM_WIDTH", 480), 160, 640);
 
